@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# pdf2md — Convert any PDF into clean, well-formatted Markdown using AI.
+# https://github.com/jschof1/pdf2md
+#
+# Licensed under the MIT License. See LICENSE file for details.
+#
+# Dependencies:
+#   - python3 with pymupdf (auto-installed if missing)
+#   - curl
+#   - GEMINI_API_KEY environment variable (free at https://aistudio.google.com/apikey)
+
+set -euo pipefail
+
+VERSION="1.0.0"
+
+# ── Colors ────────────────────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+DIM='\033[2m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+info()  { echo -e "${GREEN}✓${RESET} $*" >&2; }
+warn()  { echo -e "${YELLOW}⚠${RESET} $*" >&2; }
+error() { echo -e "${RED}✗${RESET} $*" >&2; }
+
+# ── Usage ─────────────────────────────────────────────────────────────────
+usage() {
+    cat <<EOF
+${BOLD}pdf2md${RESET} ${DIM}v${VERSION}${RESET} — Convert PDF to Markdown (AI-enhanced)
+
+${BOLD}Usage:${RESET}
+  pdf2md <input.pdf> [output.md] [options]
+
+${BOLD}Arguments:${RESET}
+  input.pdf   Path to PDF file
+  output.md   Output path (default: same name, .md extension)
+
+${BOLD}Options:${RESET}
+  --no-ai       Basic text extraction only (no AI formatting)
+  --model MODEL Gemini model to use (default: gemini-2.5-flash)
+  --chunk N     Pages per AI chunk (default: 5)
+  -q, --quiet   Suppress progress output
+  -v, --version Print version
+  -h, --help    Show this help
+
+${BOLD}Environment:${RESET}
+  GEMINI_API_KEY  Required for AI mode. Get one free:
+                  ${DIM}https://aistudio.google.com/apikey${RESET}
+
+${BOLD}Examples:${RESET}
+  pdf2md report.pdf                        # AI-formatted
+  pdf2md report.pdf ./out/report.md        # custom output path
+  pdf2md report.pdf --no-ai                # raw extraction only
+  pdf2md report.pdf --chunk 3              # smaller chunks for dense docs
+  pdf2md report.pdf --model gemini-2.5-pro # use a different model
+
+EOF
+    exit 0
+}
+
+# ── Parse args ────────────────────────────────────────────────────────────
+INPUT=""
+OUTPUT=""
+NO_AI=false
+MODEL=""
+CHUNK_SIZE=""
+QUIET=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)     usage ;;
+        -v|--version)  echo "pdf2md v${VERSION}"; exit 0 ;;
+        --no-ai)       NO_AI=true; shift ;;
+        -q|--quiet)    QUIET=true; shift ;;
+        --model)       MODEL="$2"; shift 2 ;;
+        --chunk)       CHUNK_SIZE="$2"; shift 2 ;;
+        -*)            error "Unknown option: $1"; exit 1 ;;
+        *)
+            if [[ -z "$INPUT" ]]; then
+                INPUT="$1"
+            elif [[ -z "$OUTPUT" ]]; then
+                OUTPUT="$1"
+            else
+                error "Unexpected argument: $1"; exit 1
+            fi
+            shift
+            ;;
+    esac
+done
+
+[[ -z "$INPUT" ]] && { error "No input file specified. Run ${BOLD}pdf2md --help${RESET} for usage."; exit 1; }
+[[ ! -f "$INPUT" ]] && { error "File not found: $INPUT"; exit 1; }
+[[ -z "$OUTPUT" ]] && OUTPUT="${INPUT%.pdf}.md"
+
+# Defaults (allowing future config file overrides)
+: "${MODEL:=gemini-2.5-flash}"
+: "${CHUNK_SIZE:=5}"
+
+log() { [[ "$QUIET" == true ]] || echo -e "$*" >&2; }
+
+# ── Check dependencies ───────────────────────────────────────────────────
+if ! command -v python3 &>/dev/null; then
+    error "python3 is required but not found in PATH"
+    exit 1
+fi
+
+if ! python3 -c "import fitz" 2>/dev/null; then
+    log "${DIM}Installing pymupdf...${RESET}"
+    if pip3 install --break-system-packages pymupdf >/dev/null 2>&1; then
+        : # installed
+    elif pip3 install pymupdf >/dev/null 2>&1; then
+        : # installed (non-PEP 668 system)
+    elif python3 -m pip install pymupdf >/dev/null 2>&1; then
+        : # installed via python -m pip
+    else
+        error "Could not install pymupdf. Try: ${BOLD}pip install pymupdf${RESET}"
+        exit 1
+    fi
+fi
+
+if ! command -v curl &>/dev/null; then
+    error "curl is required but not found in PATH"
+    exit 1
+fi
+
+if [[ "$NO_AI" == false ]] && [[ -z "${GEMINI_API_KEY:-}" ]]; then
+    warn "GEMINI_API_KEY not set — falling back to basic extraction"
+    warn "Get a free key at ${DIM}https://aistudio.google.com/apikey${RESET}"
+    NO_AI=true
+fi
+
+# ── Create temp workdir ──────────────────────────────────────────────────
+WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/pdf2md-XXXXXX")
+trap 'rm -rf "$WORKDIR"' EXIT
+
+# ── Extract & chunk via Python ────────────────────────────────────────────
+log "${DIM}Extracting text from ${INPUT}...${RESET}"
+
+CHUNK_COUNT=$(python3 - "$INPUT" "$WORKDIR" "$CHUNK_SIZE" <<'PYEOF'
+import sys, fitz, json, os
+
+input_path = sys.argv[1]
+workdir = sys.argv[2]
+chunk_size = int(sys.argv[3])
+
+try:
+    doc = fitz.open(input_path)
+except Exception as e:
+    print(f"Error opening PDF: {e}", file=sys.stderr)
+    sys.exit(1)
+
+total_pages = doc.page_count
+
+if total_pages == 0:
+    print("0")
+    sys.exit(0)
+
+with open(os.path.join(workdir, "meta.json"), "w") as f:
+    json.dump({"total_pages": total_pages, "chunk_size": chunk_size}, f)
+
+chunks = []
+current_text = ""
+current_start = 1
+
+for i, page in enumerate(doc):
+    text = page.get_text()
+    if text.strip():
+        current_text += text + "\n"
+
+    page_num = i + 1
+    if (page_num % chunk_size == 0) or (page_num == total_pages):
+        if current_text.strip():
+            chunks.append({
+                "start_page": current_start,
+                "end_page": page_num,
+                "text": current_text
+            })
+            current_text = ""
+            current_start = page_num + 1
+
+doc.close()
+
+for i, chunk in enumerate(chunks):
+    with open(os.path.join(workdir, f"chunk_{i}.txt"), "w") as f:
+        f.write(chunk["text"])
+    with open(os.path.join(workdir, f"chunk_{i}.meta"), "w") as f:
+        json.dump({"start_page": chunk["start_page"], "end_page": chunk["end_page"]}, f)
+
+print(len(chunks))
+PYEOF
+)
+
+TOTAL_PAGES=$(python3 -c "import json; print(json.load(open('${WORKDIR}/meta.json'))['total_pages'])" 2>/dev/null || echo "?")
+
+if [[ "$CHUNK_COUNT" -eq 0 ]] || [[ ! -f "$WORKDIR/chunk_0.txt" ]]; then
+    error "No text could be extracted. The PDF may be image-based."
+    error "Try an OCR tool first, or use --no-ai for a quick check."
+    exit 1
+fi
+
+# ── Basic mode (no AI) ───────────────────────────────────────────────────
+if [[ "$NO_AI" == true ]]; then
+    cat "$WORKDIR"/chunk_*.txt > "$OUTPUT"
+    info "Created ${OUTPUT} ${DIM}(${TOTAL_PAGES} pages, basic extraction)${RESET}"
+    exit 0
+fi
+
+# ── AI formatting ────────────────────────────────────────────────────────
+log "${DIM}Formatting with AI (${MODEL}, ${CHUNK_COUNT} chunk(s))...${RESET}"
+
+SYSTEM_PROMPT='You are a precise document-to-Markdown converter. Convert the provided raw PDF text into clean, well-structured Markdown following these rules:
+
+1. Use proper heading hierarchy (h1 → h2 → h3) based on the document structure
+2. Use Markdown tables for any tabular data, comparisons, or categorized lists (e.g. priority/action items)
+3. Use bullet lists for unordered items, numbered lists for sequential steps
+4. Use ✅ for positive/good items and ❌ for issues/problems
+5. Use blockquotes (>) for callouts, highlighted boxes, or severity labels
+6. Use **bold** for key terms, metric scores, and important labels
+7. Preserve ALL content exactly as written — do NOT summarize, omit, or shorten anything
+8. Add horizontal rules (---) between major sections
+9. Keep the original wording exactly as-is; only add Markdown formatting
+10. If this appears to be the start of a document, use h1 for the main title
+11. If this appears to be a middle or end section, use h2/h3 headings as appropriate
+12. Do NOT wrap the entire output in a code fence (```markdown)
+
+Output ONLY the Markdown. No preamble, no explanation, no commentary.'
+
+FINAL_OUTPUT=""
+
+for i in $(seq 0 $((CHUNK_COUNT - 1))); do
+    CHUNK_META_PATH="${WORKDIR}/chunk_${i}.meta"
+    START_PAGE=$(python3 -c "import json; print(json.load(open('${CHUNK_META_PATH}'))['start_page'])")
+    END_PAGE=$(python3 -c "import json; print(json.load(open('${CHUNK_META_PATH}'))['end_page'])")
+
+    log "  ${DIM}Chunk $((i+1))/${CHUNK_COUNT} (pages ${START_PAGE}-${END_PAGE})...${RESET}"
+
+    # Build JSON payload via Python (avoids bash escaping issues)
+    python3 - "$WORKDIR" "$i" "$SYSTEM_PROMPT" <<'PYEOF'
+import json, sys, os
+
+workdir = sys.argv[1]
+chunk_idx = sys.argv[2]
+system_prompt = sys.argv[3]
+
+chunk_path = os.path.join(workdir, f"chunk_{chunk_idx}.txt")
+with open(chunk_path, "r") as f:
+    text = f.read()
+
+prompt = f"{system_prompt}\n\nHere is the raw PDF text to convert:\n\n{text}"
+
+payload = {
+    "contents": [{"parts": [{"text": prompt}]}],
+    "generationConfig": {
+        "temperature": 0.1,
+        "maxOutputTokens": 65536,
+        "thinkingConfig": {"thinkingBudget": 0}
+    }
+}
+
+payload_path = os.path.join(workdir, f"payload_{chunk_idx}.json")
+with open(payload_path, "w") as f:
+    json.dump(payload, f)
+PYEOF
+
+    # Call Gemini API
+    HTTP_CODE=$(curl -s --max-time 300 \
+        -o "${WORKDIR}/response_${i}.json" \
+        -w "%{http_code}" \
+        "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${GEMINI_API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d @"${WORKDIR}/payload_${i}.json")
+
+    if [[ "$HTTP_CODE" != "200" ]]; then
+        warn "API error (HTTP ${HTTP_CODE}) on chunk $((i+1)), using raw text"
+        CHUNK_MD=$(cat "${WORKDIR}/chunk_${i}.txt")
+    else
+        # Extract markdown from response
+        CHUNK_MD=$(python3 - "$WORKDIR" "$i" <<'PYEOF'
+import json, sys, os
+
+workdir = sys.argv[1]
+chunk_idx = sys.argv[2]
+resp_path = os.path.join(workdir, f"response_{chunk_idx}.json")
+
+try:
+    with open(resp_path) as f:
+        r = json.load(f)
+
+    if "error" in r:
+        print(f"API Error: {r['error']['message'][:200]}", file=sys.stderr)
+        sys.exit(1)
+
+    md = r["candidates"][0]["content"]["parts"][0]["text"].rstrip()
+    finish = r["candidates"][0].get("finishReason", "UNKNOWN")
+
+    if finish == "MAX_TOKENS":
+        print(f"  Output truncated (MAX_TOKENS) — try reducing --chunk size", file=sys.stderr)
+
+    print(md)
+
+except Exception as e:
+    print(f"Parse error: {e}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+        ) || true
+
+        if [[ -z "$CHUNK_MD" ]]; then
+            warn "Parse error on chunk $((i+1)), using raw text"
+            CHUNK_MD=$(cat "${WORKDIR}/chunk_${i}.txt")
+        fi
+    fi
+
+    # Append with horizontal rule between chunks
+    if [[ -n "$FINAL_OUTPUT" ]]; then
+        FINAL_OUTPUT="${FINAL_OUTPUT}"$'\n\n---\n\n'"${CHUNK_MD}"
+    else
+        FINAL_OUTPUT="$CHUNK_MD"
+    fi
+done
+
+# ── Write output ─────────────────────────────────────────────────────────
+echo "$FINAL_OUTPUT" > "$OUTPUT"
+
+log ""
+info "${BOLD}${OUTPUT}${RESET}"
+log "  ${DIM}Pages: ${TOTAL_PAGES} | Chunks: ${CHUNK_COUNT} | Model: ${MODEL}${RESET}"
