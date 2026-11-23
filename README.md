@@ -107,7 +107,7 @@ Arguments:
 
 Options:
   --no-ai       Basic text extraction only (no AI formatting)
-  --model MODEL Gemini model to use (default: gemini-2.5-flash)
+  --model MODEL Gemini model to use (default: gemini-3.5-flash-lite)
   --chunk N     Pages per AI chunk (default: 5)
   -q, --quiet   Suppress progress output
   -v, --version Print version
