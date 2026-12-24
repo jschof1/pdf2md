@@ -39,7 +39,7 @@ ${BOLD}Arguments:${RESET}
 
 ${BOLD}Options:${RESET}
   --no-ai       Basic text extraction only (no AI formatting)
-  --model MODEL Gemini model to use (default: gemini-2.5-flash)
+  --model MODEL Gemini model to use (default: gemini-3.5-flash-lite)
   --chunk N     Pages per AI chunk (default: 5)
   -q, --quiet   Suppress progress output
   -v, --version Print version
@@ -95,7 +95,7 @@ done
 [[ -z "$OUTPUT" ]] && OUTPUT="${INPUT%.pdf}.md"
 
 # Defaults (allowing future config file overrides)
-: "${MODEL:=gemini-2.5-flash}"
+: "${MODEL:=gemini-3.5-flash-lite}"
 : "${CHUNK_SIZE:=5}"
 
 log() { [[ "$QUIET" == true ]] || echo -e "$*" >&2; }
@@ -237,7 +237,7 @@ for i in $(seq 0 $((CHUNK_COUNT - 1))); do
     log "  ${DIM}Chunk $((i+1))/${CHUNK_COUNT} (pages ${START_PAGE}-${END_PAGE})...${RESET}"
 
     # Build JSON payload via Python (avoids bash escaping issues)
-    python3 - "$WORKDIR" "$i" "$SYSTEM_PROMPT" <<'PYEOF'
+    python3 - "$WORKDIR" "$i" "$SYSTEM_PROMPT" "$MODEL" <<'PYEOF'
 import json, sys, os
 
 workdir = sys.argv[1]
@@ -253,11 +253,12 @@ prompt = f"{system_prompt}\n\nHere is the raw PDF text to convert:\n\n{text}"
 payload = {
     "contents": [{"parts": [{"text": prompt}]}],
     "generationConfig": {
-        "temperature": 0.1,
-        "maxOutputTokens": 65536,
-        "thinkingConfig": {"thinkingBudget": 0}
+        "maxOutputTokens": 65536
     }
 }
+
+if sys.argv[4] != "gemini-3.5-flash-lite":
+    payload["generationConfig"].update(temperature=0.1, thinkingConfig={"thinkingBudget": 0})
 
 payload_path = os.path.join(workdir, f"payload_{chunk_idx}.json")
 with open(payload_path, "w") as f:
@@ -292,7 +293,10 @@ try:
         print(f"API Error: {r['error']['message'][:200]}", file=sys.stderr)
         sys.exit(1)
 
-    md = r["candidates"][0]["content"]["parts"][0]["text"].rstrip()
+    parts = r["candidates"][0]["content"]["parts"]
+    md = "".join(part.get("text", "") for part in parts if not part.get("thought")).rstrip()
+    if not md:
+        raise ValueError("Gemini returned no Markdown")
     finish = r["candidates"][0].get("finishReason", "UNKNOWN")
 
     if finish == "MAX_TOKENS":
